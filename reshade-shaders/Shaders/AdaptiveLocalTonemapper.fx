@@ -4,6 +4,7 @@
 // Modified version (2026-12-30): Cronos5360, with Claude (Claude Sonnet 5.6, Anthropic)
 //   - full-screen local luminance textures, per-pixel temporal smoothing removed
 //   - fixes: LAB gamma order, noise threshold, white point, bloom extraction, micro contrast debug view
+//   - added "Main" menu: game and monitor colour curves (sRGB / Gamma 2.2)
 // Credits: 
 //     100% of code written by multiple LLMs
 //     Some adaptation Code from luluco250's AdaptiveTonemapper.fx
@@ -37,6 +38,23 @@ texture AgXLUTTex < source = "AgX-default_contrast.lut.png"; > { Width = 32*32; 
 sampler2D AgXLUTSampler { Texture = AgXLUTTex; };   
 
 //#region Uniforms
+
+// Main
+uniform int InputEncoding <
+    ui_category = "Main";
+    ui_label = "Game Colour Curve";
+    ui_type = "combo";
+    ui_items = "sRGB\0Gamma 2.2\0";
+    ui_tooltip = "Pick the brightness style your game uses. Most games use sRGB, so start there.";
+> = 0;
+
+uniform int OutputEncoding <
+    ui_category = "Main";
+    ui_label = "Monitor Colour Curve";
+    ui_type = "combo";
+    ui_items = "sRGB\0Gamma 2.2\0";
+    ui_tooltip = "Pick the brightness style your monitor uses. Most monitors use sRGB; if unsure, keep this.";
+> = 0;
 
 // Basic Settings
 uniform float SceneBrightness <
@@ -534,6 +552,23 @@ sampler BackBuffer {
     MipFilter = POINT;
 };
 
+// Courbes de couleur : le materiel decode/encode en sRGB, on corrige pour le Gamma 2.2
+float3 LinearToSrgb(float3 c) {
+    c = saturate(c);
+    return (c <= 0.0031308) ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+float3 SrgbToLinear(float3 c) {
+    return (c <= 0.04045) ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+
+float4 SampleBack(float2 uv) {
+    float4 c = tex2D(BackBuffer, uv);
+    if (InputEncoding == 1)
+        c.rgb = pow(LinearToSrgb(c.rgb), 2.2);
+    return c;
+}
+
 texture SmallTex {
     Width = ADAPTIVE_TONEMAPPER_SMALL_TEX_SIZE;
     Height = ADAPTIVE_TONEMAPPER_SMALL_TEX_SIZE;
@@ -848,7 +883,7 @@ float4 PS_BloomPrefilter(float4 pos : SV_Position, float2 texcoord : TEXCOORD) :
     int k = 0;
     for (int y = -1; y <= 1; y++) {
         for (int x = -1; x <= 1; x++) {
-            preBlurredSource += tex2D(BackBuffer, texcoord + float2(x, y) * ps) * weights[k];
+            preBlurredSource += SampleBack(texcoord + float2(x, y) * ps) * weights[k];
             totalPreBlurWeight += weights[k];
             k++;
         }
@@ -995,12 +1030,12 @@ float4 PS_BloomLayer3V(float4 pos : SV_Position, float2 texcoord : TEXCOORD) : S
 float4 PS_LocalLuminanceHPass(float4 pos : SV_Position, float2 texcoord : TEXCOORD) : SV_Target {
     float totalWeight = 0.0;
     float filteredLuminance = 0.0;
-    float centerLuminance = dot(tex2D(BackBuffer, texcoord).rgb, float3(0.2126, 0.7152, 0.0722));
+    float centerLuminance = dot(SampleBack(texcoord).rgb, float3(0.2126, 0.7152, 0.0722));
 
     [unroll]
     for (int x = -BILATERAL_SAMPLES / 2; x <= BILATERAL_SAMPLES / 2; x++) {
         float2 offset = float2(x, 0) * BILATERAL_RADIUS * ReShade::PixelSize.x;
-        float3 sampleColor = tex2D(BackBuffer, texcoord + offset).rgb;
+        float3 sampleColor = SampleBack(texcoord + offset).rgb;
         float sampleLuminance = dot(sampleColor, float3(0.2126, 0.7152, 0.0722));
 
         float spatialWeight = exp(-(x*x) / (2.0 * BILATERAL_SIGMA_SPATIAL * BILATERAL_SIGMA_SPATIAL));
@@ -1019,7 +1054,7 @@ float4 PS_LocalLuminanceVPass(float4 pos : SV_Position, float2 texcoord : TEXCOO
     float totalWeight = 0.0;
     float filteredLuminance = 0.0;
     // Recalculate center luminance from original backbuffer for range comparison
-    float centerLuminanceOriginal = dot(tex2D(BackBuffer, texcoord).rgb, float3(0.2126, 0.7152, 0.0722));
+    float centerLuminanceOriginal = dot(SampleBack(texcoord).rgb, float3(0.2126, 0.7152, 0.0722));
 
     [unroll]
     for (int y = -BILATERAL_SAMPLES / 2; y <= BILATERAL_SAMPLES / 2; y++) {
@@ -1045,7 +1080,7 @@ float4 PS_LocalLuminanceVPass(float4 pos : SV_Position, float2 texcoord : TEXCOO
 // Calculate adaptation values
 float4 PS_CalculateAdaptation(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target {
     // Fetch current color and compute luminance
-    float3 color = tex2D(BackBuffer, uv).rgb;
+    float3 color = SampleBack(uv).rgb;
     float currentAdapt = dot(color, float3(0.299, 0.587, 0.114));
     currentAdapt *= AdaptSensitivity;
 
@@ -1092,7 +1127,7 @@ float4 ApplyMicroContrast(float3 color, float2 texcoord, out float4 debugOutput)
     [unroll]
     for(int i = 0; i < numDirections; i++) {
         float2 offset = directions[i] * ReShade::PixelSize * 2.0;
-        float3 sampleLab = RGB2Lab(tex2D(BackBuffer, texcoord + offset).rgb);
+        float3 sampleLab = RGB2Lab(SampleBack(texcoord + offset).rgb);
         
         // Calculate detail in LAB space
         float3 detailVector = labColor - sampleLab;
@@ -1145,7 +1180,7 @@ float3 ApplyLocalContrast(float3 color, float2 texcoord) {
         [unroll]
         for (int y = -2; y <= 2; y++) {
             float2 offset = float2(x, y) * LocalContrastRadius * ReShade::PixelSize;
-            float3 neighborLab = RGB2Lab(tex2D(BackBuffer, texcoord + offset).rgb);
+            float3 neighborLab = RGB2Lab(SampleBack(texcoord + offset).rgb);
             
             // Spatial weight
             float spatialWeight = exp(-(x*x + y*y) / (2.0 * LocalContrastRadius * LocalContrastRadius));
@@ -1175,7 +1210,7 @@ float3 ApplyLocalContrast(float3 color, float2 texcoord) {
 // Modified Main PS to incorporate bloom and its debug views
 float4 MainPS(float4 pos : SV_POSITION, float2 texcoord : TEXCOORD) : SV_TARGET
 {
-    float4 color = tex2D(BackBuffer, texcoord);
+    float4 color = SampleBack(texcoord);
     float4 originalColor = color;
 
     // Get local luminance from the pre-calculated texture
@@ -1224,7 +1259,7 @@ float4 MainPS(float4 pos : SV_POSITION, float2 texcoord : TEXCOORD) : SV_TARGET
                 for (int y = -2; y <= 2; y++) {
                     float2 offset = float2(x, y) * LocalContrastRadius * ReShade::PixelSize;
                     // Apply total brightness to samples before LAB conversion
-                    float3 neighborLab = RGB2Lab(tex2D(BackBuffer, texcoord + offset).rgb * totalBrightness);
+                    float3 neighborLab = RGB2Lab(SampleBack(texcoord + offset).rgb * totalBrightness);
                     
                     // Spatial weight
                     float spatialWeight = exp(-(x*x + y*y) / (2.0 * LocalContrastRadius * LocalContrastRadius));
@@ -1272,7 +1307,7 @@ float4 MainPS(float4 pos : SV_POSITION, float2 texcoord : TEXCOORD) : SV_TARGET
             for(int i = 0; i < numDirections; i++) {
                 float2 offset = directions[i] * ReShade::PixelSize * 2.0;
                 // Apply total brightness to samples before LAB conversion
-                float3 sampleLab = RGB2Lab(tex2D(BackBuffer, texcoord + offset).rgb * totalBrightness);
+                float3 sampleLab = RGB2Lab(SampleBack(texcoord + offset).rgb * totalBrightness);
                 
                 // Calculate detail in LAB space
                 float3 detailVector = labColor - sampleLab;
@@ -1464,7 +1499,11 @@ float4 MainPS(float4 pos : SV_POSITION, float2 texcoord : TEXCOORD) : SV_TARGET
     // Resultat final
     color.rgb = blendedColor; 
 
-    return saturate(color); // Final saturation clamp
+    color = saturate(color);
+    if (OutputEncoding == 1)
+        color.rgb = SrgbToLinear(pow(color.rgb, 1.0 / 2.2)); // le materiel reencode en sRGB
+
+    return color;
 }
 
 //#endregion
