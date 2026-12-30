@@ -1,5 +1,9 @@
 // Adaptive Local Tonemapper for ReShade
 // Author: CR
+// Source: https://github.com/sambow23/reshadestuff (sambow23, GPL-3.0)
+// Modified version (2026-12-30): Cronos5360, with Claude (Claude Sonnet 5.6, Anthropic)
+//   - full-screen local luminance textures, per-pixel temporal smoothing removed
+//   - fixes: LAB gamma order, noise threshold, white point, bloom extraction, micro contrast debug view
 // Credits: 
 //     100% of code written by multiple LLMs
 //     Some adaptation Code from luluco250's AdaptiveTonemapper.fx
@@ -481,10 +485,10 @@ uniform float MicroContrastNoiseThreshold <
     ui_label = "Micro Contrast Noise Threshold";
     ui_tooltip = "Luminance threshold below which differences are considered noise and not enhanced. Higher values reduce noise enhancement.";
     ui_category = "Local and Micro Contrast";
-    ui_min = 0.001;
-    ui_max = 0.1;
-    ui_step = 0.001;
-> = 0.02;
+    ui_min = 0.01;
+    ui_max = 10.0;
+    ui_step = 0.01;
+> = 1.0;
 
 // Local adaptation control
 uniform float LocalAdaptationStrength <
@@ -496,16 +500,6 @@ uniform float LocalAdaptationStrength <
     ui_max = 1.0;
     ui_step = 0.01;
 > = 0.25;
-
-uniform float LocalAdaptSmoothingMultiplier <
-    ui_type = "slider";
-    ui_label = "Local Adaptation Smoothing";
-    ui_tooltip = "Multiplier for adaptation time when smoothing local luminance changes. Higher values create smoother transitions but more lag in local adaptation.";
-    ui_category = "Tone Mapping";
-    ui_min = 0.5;
-    ui_max = 5.0;
-    ui_step = 0.1;
-> = 1.0;
 
 // Add these debug uniforms
 uniform int DebugMode <
@@ -557,19 +551,18 @@ sampler LastAdapt {
 };
 
 texture LocalLuminanceHPassTex {
+    Width = BUFFER_WIDTH;
+    Height = BUFFER_HEIGHT;
     Format = R32F; // Store intermediate horizontal pass luminance
 };
 sampler LocalLuminanceHPassSampler { Texture = LocalLuminanceHPassTex; };
 
 texture LocalLuminanceTex {
+    Width = BUFFER_WIDTH;
+    Height = BUFFER_HEIGHT;
     Format = R32F; // Store final vertical pass luminance
 };
 sampler LocalLuminanceSampler { Texture = LocalLuminanceTex; };
-
-texture PrevLocalLuminanceTex {
-    Format = R32F; // Store previous frame's local luminance for temporal smoothing
-};
-sampler PrevLocalLuminanceSampler { Texture = PrevLocalLuminanceTex; };
 
 // Bloom textures
 texture BloomThresholdTex {
@@ -887,13 +880,8 @@ float4 PS_BloomPrefilter(float4 pos : SV_Position, float2 texcoord : TEXCOORD) :
         contribution *= bloomAdaptationFactor;
     }
     
-    // Apply bloom value to LAB channels, emphasizing the L channel
-    float3 brightBloomLab = float3(labColor.x * contribution * BloomTint.r, 
-                                   labColor.y * contribution * BloomTint.g, 
-                                   labColor.z * contribution * BloomTint.b);
-
-    // Convert back to RGB space
-    float3 bloomColorRGB = Lab2RGB(brightBloomLab);
+    // Extraction en RGB lineaire (l'ancienne mise a l'echelle en LAB rendait le bloom quasi invisible)
+    float3 bloomColorRGB = preBlurredSource.rgb * (contribution / max(brightness, 0.0001)) * BloomTint;
     
     return float4(bloomColorRGB, 1.0);
 }
@@ -1050,18 +1038,8 @@ float4 PS_LocalLuminanceVPass(float4 pos : SV_Position, float2 texcoord : TEXCOO
 
     float currentLuminance = filteredLuminance / max(totalWeight, 0.0001);
     
-    // Apply temporal smoothing by blending with previous frame's luminance
-    float prevLuminance = tex2D(PrevLocalLuminanceSampler, texcoord).r;
-    
-    // Use the same adaptation time parameter used for global adaptation
-    float alpha = 0.0;
-    if (AdaptTime > 0.0)
-        alpha = 1.0 - exp(- (FrameTime * 0.001) / (AdaptTime * LocalAdaptSmoothingMultiplier));
-    else
-        alpha = 1.0; // Immediate adaptation if AdaptTime is zero
-    
-    // Blend current and previous luminance values
-    return lerp(prevLuminance, currentLuminance, alpha);
+    // Pas de lissage temporel par pixel : il laisse des trainees en mouvement
+    return currentLuminance;
 }
 
 // Calculate adaptation values
@@ -1194,11 +1172,6 @@ float3 ApplyLocalContrast(float3 color, float2 texcoord) {
     return Lab2RGB(labColor);
 }
 
-// Save current local luminance for the next frame
-float4 PS_SaveLocalLuminance(float4 pos : SV_Position, float2 texcoord : TEXCOORD) : SV_Target {
-    return tex2D(LocalLuminanceSampler, texcoord);
-}
-
 // Modified Main PS to incorporate bloom and its debug views
 float4 MainPS(float4 pos : SV_POSITION, float2 texcoord : TEXCOORD) : SV_TARGET
 {
@@ -1233,9 +1206,6 @@ float4 MainPS(float4 pos : SV_POSITION, float2 texcoord : TEXCOORD) : SV_TARGET
     // Apply total brightness before converting to LAB
     float3 labColor = RGB2Lab(color.rgb * totalBrightness);
     float4 debugOutput = 0.0;
-
-    // Apply LAB Gamma adjustment to Lightness channel
-    labColor.x = pow(max(labColor.x / 100.0, 0.0001), 1.0 / LabGamma) * 100.0; // Normalize L (0-100 -> 0-1), apply gamma, scale back
 
     // Apply all LAB-space operations
     if (EnableLocalContrast || EnableMicroContrast || true) // Always apply LAB processing
@@ -1335,16 +1305,19 @@ float4 MainPS(float4 pos : SV_POSITION, float2 texcoord : TEXCOORD) : SV_TARGET
             // Debug output handling
             if (DebugMode > 0) {
                 switch(DebugMode) {
-                    case 1: debugOutput = float4(debugDetailVectors * DebugMultiplier / numDirections, 1.0); break;
+                    case 1: debugOutput = float4(debugDetailVectors * 0.1 * DebugMultiplier / numDirections, 1.0); break;
                     case 2: debugOutput = float4(debugNoiseMask.xxx * DebugMultiplier / numDirections, 1.0); break;
-                    case 3: debugOutput = float4(debugDetailStrength.xxx * DebugMultiplier / numDirections, 1.0); break;
-                    case 4: debugOutput = float4(normalize(microDetail) * 0.5 + 0.5, 1.0); break;
+                    case 3: debugOutput = float4(debugDetailStrength.xxx * 0.1 * DebugMultiplier / numDirections, 1.0); break;
+                    case 4: debugOutput = float4(normalize(microDetail + 0.00001) * 0.5 + 0.5, 1.0); break;
                 }
             }
         }
         
         // Apply zonal adjustments in LAB space
         // L channel in LAB is perceptual luminance
+        // LabGamma apres les contrastes (memes valeurs pour pixel et voisins)
+        labColor.x = pow(max(labColor.x / 100.0, 0.0001), 1.0 / LabGamma) * 100.0; // Normalize L (0-100 -> 0-1), apply gamma, scale back
+
         float luminance = labColor.x / 100.0; // L ranges from 0-100, normalize to 0-1
         
         // Zonal Definitions
@@ -1439,15 +1412,9 @@ float4 MainPS(float4 pos : SV_POSITION, float2 texcoord : TEXCOORD) : SV_TARGET
         color.rgb += combinedBloom.rgb; // Additive blend
     }
 
-    // --- Micro Contrast Debug View --- (Has its own separate DebugMode uniform)
-    if (DebugMode > 0 && EnableMicroContrast) { 
-        // Assuming debugOutput for micro-contrast is calculated within its block if DebugMode is active
-        // This needs to be correctly sourced if micro-contrast debug is desired.
-        // For now, this just illustrates placement relative to bloom debug.
-        // If micro-contrast debug is active, it might take precedence or be combined.
-        // For simplicity, let micro-contrast debug take precedence if its DebugMode > 0.
-        // float4 microContrastDebugOutput = getMicroContrastDebugOutput(); // Placeholder
-        // return microContrastDebugOutput; 
+    // --- Micro Contrast Debug View ---
+    if (DebugMode > 0 && EnableMicroContrast) {
+        return float4(saturate(debugOutput.rgb), 1.0);
     }
 
     // --- Bloom Debug Views --- (Takes precedence over final output if active)
@@ -1474,6 +1441,8 @@ float4 MainPS(float4 pos : SV_POSITION, float2 texcoord : TEXCOORD) : SV_TARGET
     float3 blendedColor;
     float3 processedColor = color.rgb; // Result after tonemapping, gamut, gamma, AND bloom
 
+    processedColor *= whitePoint; // uniquement sur l'image traitee
+
     switch (BlendMode)
     {
         case 0: blendedColor = lerp(originalColor.rgb, processedColor, GlobalOpacity); break;
@@ -1492,8 +1461,8 @@ float4 MainPS(float4 pos : SV_POSITION, float2 texcoord : TEXCOORD) : SV_TARGET
         default: blendedColor = lerp(originalColor.rgb, processedColor, GlobalOpacity); break;
     }
 
-    // Apply white point scaling *after* blending
-    color.rgb = blendedColor * whitePoint; 
+    // Resultat final
+    color.rgb = blendedColor; 
 
     return saturate(color); // Final saturation clamp
 }
@@ -1507,7 +1476,6 @@ technique LocalTonemapper {
     pass SaveAdaptation { VertexShader = PostProcessVS; PixelShader = PS_SaveAdaptation; RenderTarget = LastAdaptTex; }
     pass LocalLuminanceHPass { VertexShader = PostProcessVS; PixelShader = PS_LocalLuminanceHPass; RenderTarget = LocalLuminanceHPassTex; }
     pass LocalLuminanceVPass { VertexShader = PostProcessVS; PixelShader = PS_LocalLuminanceVPass; RenderTarget = LocalLuminanceTex; }
-    pass SaveLocalLuminance { VertexShader = PostProcessVS; PixelShader = PS_SaveLocalLuminance; RenderTarget = PrevLocalLuminanceTex; }
     
     // Bloom extraction and blur passes
     pass BloomPrefilterPass { // Renamed from BloomThreshold to reflect its new role
