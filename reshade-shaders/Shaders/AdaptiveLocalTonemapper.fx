@@ -1,10 +1,40 @@
 // Adaptive Local Tonemapper for ReShade
 // Author: CR
 // Source: https://github.com/sambow23/reshadestuff (sambow23, GPL-3.0)
-// Modified version (2026-12-30): Cronos5360, with Claude (Claude Sonnet 5.6, Anthropic)
-//   - full-screen local luminance textures, per-pixel temporal smoothing removed
-//   - fixes: LAB gamma order, noise threshold, white point, bloom extraction, micro contrast debug view
-//   - added "Main" menu: game and monitor colour curves (sRGB / Gamma 2.2)
+// Modified version (2027-01-02): Cronos5360, with Claude (Claude Sonnet 5.6, Anthropic)
+/*
+## Changes
+
+**Features**
+- New "Main" menu: game and monitor colour curves (sRGB / Gamma 2.2)
+- New "White Point Boost" slider (default 1.2, same as the previous fixed value)
+
+**Fixes**
+- Full-screen local luminance textures; per-pixel temporal smoothing removed to avoid trails in motion
+- LAB lightness gamma now applied after the contrast passes
+- Fixed the micro contrast noise threshold and debug view
+- Micro contrast now compares against the centre pixel from before local contrast
+- White point only affects the processed image
+- Bloom extraction now done in linear RGB (bloom was barely visible)
+- Bloom layers 2 and 3 sample mipmaps to skip fewer source pixels
+- Adaptive bloom now also works with adaptation disabled
+- No more clipping to 1.0 before tonemapping; improved gamut mapping
+- Safer squaring instead of pow() on possibly negative values
+
+**Cleanup**
+- Removed unused functions and an unreachable branch
+
+## Breaking change
+Local adaptation now pivots around middle gray (0.18) instead of the adapted
+luminance. Existing presets will look different: retune "Local Adaptation
+Strength" and "Fixed Luminance" (or the adaptation settings).
+
+## Testing
+- Compiles with the ReShade FX compiler (HLSL and GLSL output)
+- Tested in game in Guild Wars 2: AgX, ACES, bloom and adaptation all work
+
+Modified by Cronos5360, with Claude (Anthropic).
+*/
 // Credits: 
 //     100% of code written by multiple LLMs
 //     Some adaptation Code from luluco250's AdaptiveTonemapper.fx
@@ -88,6 +118,16 @@ uniform float Gamma <
     ui_max = 2.2;
     ui_step = 0.01;
 > = 1.00;
+
+uniform float WhitePoint <
+    ui_type = "slider";
+    ui_label = "White Point Boost";
+    ui_tooltip = "Final multiplier on the processed image. 1.2 = previous look, 1.0 = no highlight clipping from this step.";
+    ui_category = "Final Adjustments";
+    ui_min = 1.0;
+    ui_max = 1.5;
+    ui_step = 0.01;
+> = 1.2;
 
 uniform float GlobalOpacity <
     ui_type = "slider";
@@ -604,6 +644,7 @@ texture BloomThresholdTex {
     Width = BUFFER_WIDTH * BLOOM_DOWNSAMPLE_SCALE_1;
     Height = BUFFER_HEIGHT * BLOOM_DOWNSAMPLE_SCALE_1;
     Format = RGBA16F;
+    MipLevels = 3; // pour les couches 2 et 3 du bloom
 };
 sampler BloomThresholdSampler { 
     Texture = BloomThresholdTex;
@@ -743,11 +784,11 @@ float3 Lab2RGB(float3 lab)
     );
 
     // XYZ to RGB
-    return saturate(mul(float3x3(
+    return max(mul(float3x3(
         3.2404542, -1.5371385, -0.4985314,
         -0.9692660,  1.8760108,  0.0415560,
         0.0556434, -0.2040259,  1.0572252
-    ), xyz));
+    ), xyz), 0.0);
 }
 
 // ACES RRT Tonemapping function
@@ -853,7 +894,10 @@ float3 GamutMap(float3 color) {
     
     // If any component is > 1, desaturate towards luminance
     if (maxComponent > 1.0) {
-        return lerp(float3(luminance, luminance, luminance), color, 1.0 / maxComponent);
+        // Garde la luminance et ramene la composante maximale a 1
+        if (luminance >= 1.0) return float3(1.0, 1.0, 1.0);
+        float t = (1.0 - luminance) / max(maxComponent - luminance, 0.00001);
+        return max(lerp(luminance.xxx, color, saturate(t)), 0.0);
     }
     
     // If any component is < 0 (less common but possible with some ops), 
@@ -906,10 +950,11 @@ float4 PS_BloomPrefilter(float4 pos : SV_Position, float2 texcoord : TEXCOORD) :
     contribution *= BloomIntensity;
 
     // --- Adaptive Bloom based on scene adaptation ---    
-    if (EnableAdaptation && EnableAdaptiveBloom) 
+    if (EnableAdaptiveBloom) 
     {
-        float adaptedLuminanceScene = tex2Dfetch(LastAdapt, int2(0,0), 0).x;
-        adaptedLuminanceScene = clamp(adaptedLuminanceScene, AdaptRange.x, AdaptRange.y);
+        float adaptedLuminanceScene = FixedLuminance;
+        if (EnableAdaptation)
+            adaptedLuminanceScene = clamp(tex2Dfetch(LastAdapt, int2(0,0), 0).x, AdaptRange.x, AdaptRange.y);
         adaptedLuminanceScene = max(adaptedLuminanceScene, 0.01);
         float bloomAdaptationFactor = pow(BloomAdaptationReference / adaptedLuminanceScene, AdaptiveBloomStrength);
         contribution *= bloomAdaptationFactor;
@@ -924,7 +969,9 @@ float4 PS_BloomPrefilter(float4 pos : SV_Position, float2 texcoord : TEXCOORD) :
 // Iterative Gaussian blur - Horizontal pass (inspired by PD80)
 float4 PS_BloomBlurH(float4 pos : SV_Position, float2 texcoord : TEXCOORD, sampler2D sourceSampler, float layerScale) : SV_Target
 {
-    float4 color = tex2D(sourceSampler, texcoord);
+    // Mip adapte a l'echelle de la couche (0, 1 ou 2) pour ne pas sauter de pixels source
+    float lod = log2(BLOOM_DOWNSAMPLE_SCALE_1 / layerScale);
+    float4 color = tex2Dlod(sourceSampler, float4(texcoord, 0.0, lod));
     float px = ReShade::PixelSize.x / layerScale; // Adjusted pixel size for the current layer's scale
     
     // Dynamic sigma based on BloomWidth and layer scale - wider layers get relatively more blur
@@ -949,8 +996,8 @@ float4 PS_BloomBlurH(float4 pos : SV_Position, float2 texcoord : TEXCOORD, sampl
 
         float weightPair = SigmaWeights.x * 2.0; // Combined weight for two samples
         
-        color.rgb += tex2D(sourceSampler, texcoord + float2(currentOffset * px, 0.0f)).rgb * SigmaWeights.x;
-        color.rgb += tex2D(sourceSampler, texcoord - float2(currentOffset * px, 0.0f)).rgb * SigmaWeights.x;
+        color.rgb += tex2Dlod(sourceSampler, float4(texcoord + float2(currentOffset * px, 0.0f), 0.0, lod)).rgb * SigmaWeights.x;
+        color.rgb += tex2Dlod(sourceSampler, float4(texcoord - float2(currentOffset * px, 0.0f), 0.0, lod)).rgb * SigmaWeights.x;
         
         totalWeight += weightPair;
         currentOffset += 2.0f; // Increase offset for next samples
@@ -1107,106 +1154,6 @@ float4 PS_SaveAdaptation(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Ta
     return tex2Dlod(Small, float4(ADAPT_FOCAL_POINT, 0, AdaptMipLevels - ADAPT_PRECISION));
 }
 
-float4 ApplyMicroContrast(float3 color, float2 texcoord, out float4 debugOutput) {
-    float3 labColor = RGB2Lab(color);
-    float3 microDetail = 0.0;
-    float3 totalWeight = 0.0;
-    
-    static const int numDirections = 8;
-    static const float2 directions[numDirections] = {
-        float2(1, 0), float2(-1, 0),
-        float2(0, 1), float2(0, -1),
-        float2(0.707, 0.707), float2(-0.707, 0.707),
-        float2(0.707, -0.707), float2(-0.707, -0.707)
-    };
-    
-    float3 debugDetailVectors = 0.0;
-    float debugNoiseMask = 0.0;
-    float debugDetailStrength = 0.0;
-    
-    [unroll]
-    for(int i = 0; i < numDirections; i++) {
-        float2 offset = directions[i] * ReShade::PixelSize * 2.0;
-        float3 sampleLab = RGB2Lab(SampleBack(texcoord + offset).rgb);
-        
-        // Calculate detail in LAB space
-        float3 detailVector = labColor - sampleLab;
-        
-        float lumWeight = exp(-abs(detailVector.x) / MicroContrastFalloff);
-        float colorWeight = exp(-length(detailVector.yz) / MicroContrastFalloff);
-        
-        float lumNoise = smoothstep(0.0, MicroContrastNoiseThreshold, abs(detailVector.x));
-        float colorNoise = smoothstep(0.0, MicroContrastNoiseThreshold, length(detailVector.yz));
-        
-        float3 weight = float3(lumWeight, colorWeight, colorWeight);
-        float3 noiseMask = float3(lumNoise, colorNoise, colorNoise);
-        
-        weight *= noiseMask;
-        
-        microDetail += detailVector * weight;
-        totalWeight += weight;
-        
-        // Debug information
-        debugDetailVectors += abs(detailVector);
-        debugNoiseMask += float(lumNoise + colorNoise) * 0.5;  // Fixed: convert to scalar
-        debugDetailStrength += (abs(detailVector.x) + length(detailVector.yz)) * 0.5;  // Fixed: use abs() for x
-    }
-    
-    microDetail /= max(totalWeight, float3(0.001, 0.001, 0.001));
-    
-    // Apply enhancement in LAB space
-    float3 enhancedLab = labColor + microDetail * MicroContrastStrength * float3(3.0, 1.5, 1.5);
-    
-    // Debug output handling
-    debugOutput = 0.0;
-    switch(DebugMode) {
-        case 1: debugOutput = float4(debugDetailVectors * DebugMultiplier / numDirections, 1.0); break;
-        case 2: debugOutput = float4(debugNoiseMask.xxx * DebugMultiplier / numDirections, 1.0); break;
-        case 3: debugOutput = float4(debugDetailStrength.xxx * DebugMultiplier / numDirections, 1.0); break;
-        case 4: debugOutput = float4(normalize(microDetail) * 0.5 + 0.5, 1.0); break;
-    }
-    
-    return float4(Lab2RGB(enhancedLab), 1.0);
-}
-
-float3 ApplyLocalContrast(float3 color, float2 texcoord) {
-    float3 labColor = RGB2Lab(color);
-    float3 labSum = 0;
-    float weightSum = 0;
-    
-    // Calculate local LAB statistics using bilateral filtering
-    [unroll]
-    for (int x = -2; x <= 2; x++) {
-        [unroll]
-        for (int y = -2; y <= 2; y++) {
-            float2 offset = float2(x, y) * LocalContrastRadius * ReShade::PixelSize;
-            float3 neighborLab = RGB2Lab(SampleBack(texcoord + offset).rgb);
-            
-            // Spatial weight
-            float spatialWeight = exp(-(x*x + y*y) / (2.0 * LocalContrastRadius * LocalContrastRadius));
-            
-            // Range weight in LAB space (more perceptually accurate)
-            float labDist = length(neighborLab - labColor);
-            float rangeWeight = exp(-labDist / (2.0 * 10.0)); // 10.0 is LAB sigma
-            
-            float weight = spatialWeight * rangeWeight;
-            labSum += neighborLab * weight;
-            weightSum += weight;
-        }
-    }
-    
-    float3 localLabAvg = labSum / weightSum;
-    
-    // Enhanced contrast in LAB space
-    float3 labDiff = labColor - localLabAvg;
-    
-    // Separate enhancement for L and a/b channels
-    labColor.x += labDiff.x * LocalContrastStrength * 2.0; // Luminance enhancement
-    labColor.yz += labDiff.yz * LocalContrastStrength * 1.2; // Color enhancement
-    
-    return Lab2RGB(labColor);
-}
-
 // Modified Main PS to incorporate bloom and its debug views
 float4 MainPS(float4 pos : SV_POSITION, float2 texcoord : TEXCOORD) : SV_TARGET
 {
@@ -1229,7 +1176,6 @@ float4 MainPS(float4 pos : SV_POSITION, float2 texcoord : TEXCOORD) : SV_TARGET
     }
 
     // Apply exposure adjustment with white point preservation
-    float whitePoint = 1.2;
     // Calculate combined brightness factor
     float totalBrightness = exp2(Exposure) * SceneBrightness;
     
@@ -1243,8 +1189,10 @@ float4 MainPS(float4 pos : SV_POSITION, float2 texcoord : TEXCOORD) : SV_TARGET
     float4 debugOutput = 0.0;
 
     // Apply all LAB-space operations
-    if (EnableLocalContrast || EnableMicroContrast || true) // Always apply LAB processing
     {
+        // Pixel central avant contraste local, comparable aux voisins
+        float3 labCenter = labColor;
+
         // Apply local contrast in LAB space if enabled
         if (EnableLocalContrast)
         {
@@ -1310,7 +1258,7 @@ float4 MainPS(float4 pos : SV_POSITION, float2 texcoord : TEXCOORD) : SV_TARGET
                 float3 sampleLab = RGB2Lab(SampleBack(texcoord + offset).rgb * totalBrightness);
                 
                 // Calculate detail in LAB space
-                float3 detailVector = labColor - sampleLab;
+                float3 detailVector = labCenter - sampleLab;
                 
                 float lumWeight = exp(-abs(detailVector.x) / MicroContrastFalloff);
                 float colorWeight = exp(-length(detailVector.yz) / MicroContrastFalloff);
@@ -1364,7 +1312,8 @@ float4 MainPS(float4 pos : SV_POSITION, float2 texcoord : TEXCOORD) : SV_TARGET
         float highlightWeight = smootherstep(HighlightsStart, 0.5, luminance);
         
         // Independent midtone weight calculation
-        float midtoneWeight = exp(-pow(luminance - MidtonesCenter, 2) / (2 * MidtonesWidth * MidtonesWidth));
+        float midtoneDelta = luminance - MidtonesCenter;
+        float midtoneWeight = exp(-(midtoneDelta * midtoneDelta) / (2 * MidtonesWidth * MidtonesWidth));
 
         // Normalize weights
         float totalWeight = shadowWeight + midtoneWeight + highlightWeight;
@@ -1390,9 +1339,10 @@ float4 MainPS(float4 pos : SV_POSITION, float2 texcoord : TEXCOORD) : SV_TARGET
         
         // Skin tone protection in LAB space
         // Skin tones fall within a specific region in LAB space
+        float2 skinDelta = labColor.yz - 15.0;
         float skinTone = smoothstep(0.0, 0.2, 
-                          exp(-pow(labColor.y - 15, 2) / 150) * // a channel for redness
-                          exp(-pow(labColor.z - 15, 2) / 150)); // b channel for yellowness
+                          exp(-(skinDelta.x * skinDelta.x) / 150) * // a channel for redness
+                          exp(-(skinDelta.y * skinDelta.y) / 150)); // b channel for yellowness
         
         float skinProtect = lerp(1.0, saturate(1.0 - skinTone), SkinToneProtection);
         
@@ -1401,9 +1351,6 @@ float4 MainPS(float4 pos : SV_POSITION, float2 texcoord : TEXCOORD) : SV_TARGET
         
         // Convert back to RGB just once
         color.rgb = Lab2RGB(labColor);
-    } else {
-         // If no LAB ops were enabled, need to apply brightness here before tonemapping
-         color.rgb *= totalBrightness;
     }
     
     // Apply adaptation factor. adaptedLuminance is based on original backbuffer, so divide after brightness/LAB ops
@@ -1411,7 +1358,8 @@ float4 MainPS(float4 pos : SV_POSITION, float2 texcoord : TEXCOORD) : SV_TARGET
     color.rgb /= adaptationFactor;
 
     // Tone mapping after LAB operations
-    float localAdaptation = pow(localLuminance / adaptedLuminance, 0.5);
+    // Pivot sur le gris moyen (0.18), meme echelle que la luminance locale
+    float localAdaptation = pow(max(localLuminance, 0.0) / 0.18, 0.5);
     localAdaptation = lerp(1.0, localAdaptation, LocalAdaptationStrength);
     
     float3 colorForTonemap = color.rgb * localAdaptation;
@@ -1476,7 +1424,7 @@ float4 MainPS(float4 pos : SV_POSITION, float2 texcoord : TEXCOORD) : SV_TARGET
     float3 blendedColor;
     float3 processedColor = color.rgb; // Result after tonemapping, gamut, gamma, AND bloom
 
-    processedColor *= whitePoint; // uniquement sur l'image traitee
+    processedColor *= WhitePoint; // uniquement sur l'image traitee
 
     switch (BlendMode)
     {
